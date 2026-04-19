@@ -1,0 +1,16 @@
+apiVersion: asset.sap/v1
+kind: Asset
+
+metadata:
+  id: fff79a0f-7c57-4efe-b3d3-f019bbbb72b6
+  name: AP Unmatched Invoice Detector
+  version: "1.0.0"
+
+type: n8n-workflow
+
+sourceRoot: workflows
+
+provides:
+  workflows:
+    - definitionFile: ap-unmatched-invoice-detector.n8n.json
+      name: AP Unmatched Invoice Detector – Weekly CFO Report

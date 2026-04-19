@@ -1,0 +1,310 @@
+{
+    "name": "AP Unmatched Invoice Detector – Weekly CFO Report",
+    "nodes": [
+        {
+            "parameters": {
+                "rule": {
+                    "interval": [
+                        {
+                            "field": "cronExpression",
+                            "expression": "0 7 * * 1"
+                        }
+                    ]
+                }
+            },
+            "id": "17cc385c-45ac-4014-87e7-df8876e92bf9",
+            "name": "Every Monday 07:00",
+            "type": "n8n-nodes-base.scheduleTrigger",
+            "typeVersion": 1.2,
+            "position": [
+                -1200,
+                0
+            ]
+        },
+        {
+            "parameters": {
+                "method": "GET",
+                "url": "={{ $vars.S4HANA_BASE_URL }}/sap/opu/odata/sap/API_SUPPLIERINVOICE_PROCESS_SRV/A_SupplierInvoice",
+                "authentication": "genericCredentialType",
+                "genericAuthType": "httpBasicAuth",
+                "sendQuery": true,
+                "queryParameters": {
+                    "parameters": [
+                        {
+                            "name": "$filter",
+                            "value": "={{ \"PostingDate ge datetime'\" + new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0] + \"T00:00:00'\" }}"
+                        },
+                        {
+                            "name": "$expand",
+                            "value": "to_SuplrInvcItemPurOrdRef"
+                        },
+                        {
+                            "name": "$select",
+                            "value": "SupplierInvoice,FiscalYear,CompanyCode,InvoicingParty,DocumentDate,PostingDate,InvoiceGrossAmount,DocumentCurrency,PaymentTerms,DueCalculationBaseDate,NetPaymentDays,CashDiscount1Days,CashDiscount1Percent,CashDiscount2Days,CashDiscount2Percent,PaymentBlockingReason,to_SuplrInvcItemPurOrdRef/PurchaseOrder,to_SuplrInvcItemPurOrdRef/PurchaseOrderItem"
+                        },
+                        {
+                            "name": "$format",
+                            "value": "json"
+                        },
+                        {
+                            "name": "$top",
+                            "value": "1000"
+                        }
+                    ]
+                },
+                "options": {
+                    "response": {
+                        "response": {
+                            "neverError": false
+                        }
+                    }
+                }
+            },
+            "id": "eab1e4d8-3af5-49f5-9892-bccc19ea8516",
+            "name": "Fetch Invoices from S4HANA",
+            "type": "n8n-nodes-base.httpRequest",
+            "typeVersion": 4.4,
+            "position": [
+                -960,
+                0
+            ],
+            "credentials": {
+                "httpBasicAuth": {
+                    "name": "S4HANA Basic Auth"
+                }
+            },
+            "onError": "continueErrorOutput"
+        },
+        {
+            "parameters": {
+                "jsCode": "// Detect unmatched invoices and enrich with computed dates\nconst invoices = $input.item.json.d?.results ?? [];\n\nfunction parseODataDate(odataDate) {\n  if (!odataDate) return null;\n  const ms = parseInt((odataDate + '').replace('/Date(', '').replace(')/', '').replace('/', ''), 10);\n  return isNaN(ms) ? null : new Date(ms);\n}\n\nfunction addDays(odataDate, days) {\n  if (!odataDate || !days || days === 0) return null;\n  const d = parseODataDate(odataDate);\n  if (!d) return null;\n  d.setDate(d.getDate() + Number(days));\n  return d.toISOString().split('T')[0];\n}\n\nfunction formatDate(odataDate) {\n  const d = parseODataDate(odataDate);\n  return d ? d.toISOString().split('T')[0] : null;\n}\n\nconst unmatched = [];\nfor (const inv of invoices) {\n  const poRefs = inv.to_SuplrInvcItemPurOrdRef?.results ?? [];\n  const hasBlock = inv.PaymentBlockingReason && inv.PaymentBlockingReason.trim() !== '';\n  const noPoRef = poRefs.length === 0;\n  if (!noPoRef && !hasBlock) continue;\n\n  const baseDate = inv.DueCalculationBaseDate || inv.PostingDate || null;\n\n  unmatched.push({\n    invoiceId: inv.SupplierInvoice,\n    fiscalYear: inv.FiscalYear,\n    companyCode: inv.CompanyCode,\n    supplier: inv.InvoicingParty,\n    documentDate: formatDate(inv.DocumentDate),\n    postingDate: formatDate(inv.PostingDate),\n    grossAmount: inv.InvoiceGrossAmount,\n    currency: inv.DocumentCurrency,\n    paymentTerms: inv.PaymentTerms || '',\n    netDueDate: addDays(baseDate, inv.NetPaymentDays) || formatDate(baseDate),\n    discount1Deadline: Number(inv.CashDiscount1Days) > 0 ? addDays(baseDate, inv.CashDiscount1Days) : null,\n    discount1Percent: inv.CashDiscount1Percent || '0',\n    discount2Deadline: Number(inv.CashDiscount2Days) > 0 ? addDays(baseDate, inv.CashDiscount2Days) : null,\n    discount2Percent: inv.CashDiscount2Percent || '0',\n    paymentBlock: inv.PaymentBlockingReason || '',\n    matchStatus: noPoRef ? 'No PO Reference' : 'Payment Blocked',\n    poReferences: poRefs.map(r => r.PurchaseOrder).filter(Boolean).join(', ') || 'None'\n  });\n}\n\nreturn [{ json: { invoices: unmatched, count: unmatched.length, runDate: new Date().toISOString().split('T')[0] } }];"
+            },
+            "id": "6bbd79ea-4e43-40c0-b14d-8038003fc656",
+            "name": "Detect Unmatched Invoices",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -720,
+                0
+            ]
+        },
+        {
+            "parameters": {
+                "jsCode": "const { invoices, count, runDate } = $input.item.json;\n\nconst subject = count > 0\n  ? `Weekly AP Exception Report – ${count} Unmatched Invoice(s) Detected (${runDate})`\n  : `Weekly AP Exception Report – No Exceptions (${runDate})`;\n\nlet htmlBody;\nif (count > 0) {\n  const rows = invoices.map(inv => `\n    <tr>\n      <td>${inv.invoiceId}</td>\n      <td>${inv.supplier}</td>\n      <td>${inv.companyCode}</td>\n      <td>${inv.matchStatus}</td>\n      <td>${inv.poReferences}</td>\n      <td>${inv.documentDate || ''}</td>\n      <td>${inv.netDueDate || ''}</td>\n      <td>${inv.discount1Percent || '0'}%</td>\n      <td>${inv.discount1Deadline || '—'}</td>\n      <td>${inv.discount2Percent || '0'}%</td>\n      <td>${inv.discount2Deadline || '—'}</td>\n      <td style=\"text-align:right\">${Number(inv.grossAmount).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${inv.currency}</td>\n      <td>${inv.paymentBlock || '—'}</td>\n    </tr>`);\n\n  htmlBody = `<!DOCTYPE html>\n<html>\n<head>\n<style>\n  body { font-family: Arial, sans-serif; font-size: 13px; color: #333; }\n  h2 { color: #cc0000; }\n  table { border-collapse: collapse; width: 100%; margin-top: 16px; }\n  th { background-color: #003366; color: #fff; padding: 8px 10px; text-align: left; white-space: nowrap; }\n  td { padding: 6px 10px; border-bottom: 1px solid #ddd; vertical-align: top; }\n  tr:nth-child(even) td { background-color: #f5f5f5; }\n  .footer { margin-top: 20px; font-size: 11px; color: #888; }\n</style>\n</head>\n<body>\n  <h2>AP Exception Report – Unmatched Invoices</h2>\n  <p>The following <strong>${count}</strong> supplier invoice(s) are <strong>unmatched or payment-blocked</strong> as of <strong>${runDate}</strong>. Immediate review is recommended to avoid late payments and missed discounts.</p>\n  <table>\n    <thead>\n      <tr>\n        <th>Invoice ID</th>\n        <th>Supplier</th>\n        <th>Company Code</th>\n        <th>Match Status</th>\n        <th>PO Reference</th>\n        <th>Invoice Date</th>\n        <th>Net Due Date</th>\n        <th>Disc. 1 %</th>\n        <th>Disc. 1 Deadline</th>\n        <th>Disc. 2 %</th>\n        <th>Disc. 2 Deadline</th>\n        <th>Gross Amount</th>\n        <th>Payment Block</th>\n      </tr>\n    </thead>\n    <tbody>${rows.join('')}</tbody>\n  </table>\n  <p class=\"footer\">This report is generated automatically every Monday at 07:00. Source: SAP S/4HANA – API_SUPPLIERINVOICE_PROCESS_SRV.</p>\n</body>\n</html>`;\n\n} else {\n  htmlBody = `<!DOCTYPE html>\n<html>\n<head><style>body{font-family:Arial,sans-serif;font-size:13px;color:#333;}</style></head>\n<body>\n  <h2 style=\"color:#006600;\">AP Exception Report – No Exceptions</h2>\n  <p>No unmatched or payment-blocked supplier invoices were detected for the week ending <strong>${runDate}</strong>.</p>\n  <p style=\"color:#888;font-size:11px;\">This report is generated automatically every Monday at 07:00. Source: SAP S/4HANA – API_SUPPLIERINVOICE_PROCESS_SRV.</p>\n</body>\n</html>`;\n}\n\nreturn [{ json: { subject, htmlBody, invoiceCount: count, runDate } }];"
+            },
+            "id": "aa2adffc-0eed-4eff-9ae2-c74ef250fd35",
+            "name": "Build Email Report",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -480,
+                0
+            ]
+        },
+        {
+            "parameters": {
+                "conditions": {
+                    "options": {
+                        "caseSensitive": true,
+                        "leftValue": "",
+                        "typeValidation": "strict"
+                    },
+                    "conditions": [
+                        {
+                            "id": "check-count",
+                            "leftValue": "={{ $json.invoiceCount }}",
+                            "rightValue": 0,
+                            "operator": {
+                                "type": "number",
+                                "operation": "gt"
+                            }
+                        }
+                    ],
+                    "combinator": "and"
+                },
+                "options": {}
+            },
+            "id": "63961199-8d0f-449a-bf50-91fc7bd3713a",
+            "name": "Has Unmatched Invoices?",
+            "type": "n8n-nodes-base.if",
+            "typeVersion": 2.3,
+            "position": [
+                -240,
+                0
+            ]
+        },
+        {
+            "parameters": {
+                "fromEmail": "={{ $vars.AP_REPORT_FROM_EMAIL }}",
+                "toEmail": "={{ $vars.CFO_EMAIL }}",
+                "subject": "={{ $json.subject }}",
+                "emailFormat": "html",
+                "message": "={{ $json.htmlBody }}",
+                "options": {}
+            },
+            "id": "21ef2e4a-dcbe-4bd0-adaa-dfdd00f3bf6b",
+            "name": "Send CFO Report",
+            "type": "n8n-nodes-base.emailSend",
+            "typeVersion": 2.1,
+            "position": [
+                0,
+                -120
+            ],
+            "credentials": {
+                "smtp": {
+                    "name": "SMTP Credentials"
+                }
+            }
+        },
+        {
+            "parameters": {
+                "fromEmail": "={{ $vars.AP_REPORT_FROM_EMAIL }}",
+                "toEmail": "={{ $vars.CFO_EMAIL }}",
+                "subject": "={{ $json.subject }}",
+                "emailFormat": "html",
+                "message": "={{ $json.htmlBody }}",
+                "options": {}
+            },
+            "id": "65c97489-4db5-41a7-98ae-98cc1a425163",
+            "name": "Send No Exceptions Notice",
+            "type": "n8n-nodes-base.emailSend",
+            "typeVersion": 2.1,
+            "position": [
+                0,
+                120
+            ],
+            "credentials": {
+                "smtp": {
+                    "name": "SMTP Credentials"
+                }
+            }
+        },
+        {
+            "parameters": {
+                "jsCode": "// Build API error notification email\nconst errorData = $input.item.json;\nconst runDate = new Date().toISOString().split('T')[0];\nconst errorMsg = errorData.message || errorData.error || JSON.stringify(errorData).substring(0, 500);\n\nconst subject = `⚠️ AP Invoice Report FAILED – Action Required (${runDate})`;\nconst htmlBody = `<!DOCTYPE html>\n<html>\n<head><style>body{font-family:Arial,sans-serif;font-size:13px;color:#333;} .error{background:#fff3cd;border:1px solid #ffc107;padding:12px;border-radius:4px;margin-top:12px;}</style></head>\n<body>\n  <h2 style=\"color:#cc0000;\">⚠️ AP Unmatched Invoice Report – Execution Failed</h2>\n  <p>The weekly AP exception report workflow encountered an error on <strong>${runDate}</strong> and could not complete.</p>\n  <div class=\"error\">\n    <strong>Error details:</strong><br/>\n    <code>${errorMsg}</code>\n  </div>\n  <p>Please check the n8n workflow logs and verify SAP S/4HANA API connectivity. The report was <strong>not delivered</strong> this week.</p>\n  <p style=\"color:#888;font-size:11px;\">Source: n8n – AP Unmatched Invoice Detector workflow.</p>\n</body>\n</html>`;\n\nreturn [{ json: { subject, htmlBody, runDate } }];"
+            },
+            "id": "658fcdc2-8c94-4259-8139-01acabe2f9be",
+            "name": "API Error Handler",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                -960,
+                240
+            ]
+        },
+        {
+            "parameters": {
+                "fromEmail": "={{ $vars.AP_REPORT_FROM_EMAIL }}",
+                "toEmail": "={{ $vars.CFO_EMAIL }}",
+                "subject": "={{ $json.subject }}",
+                "emailFormat": "html",
+                "message": "={{ $json.htmlBody }}",
+                "options": {}
+            },
+            "id": "ba83c7d3-1fa6-4c9d-b31a-028809173c0c",
+            "name": "Send Error Notification",
+            "type": "n8n-nodes-base.emailSend",
+            "typeVersion": 2.1,
+            "position": [
+                -720,
+                240
+            ],
+            "credentials": {
+                "smtp": {
+                    "name": "SMTP Credentials"
+                }
+            }
+        }
+    ],
+    "connections": {
+        "Every Monday 07:00": {
+            "main": [
+                [
+                    {
+                        "node": "Fetch Invoices from S4HANA",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Fetch Invoices from S4HANA": {
+            "main": [
+                [
+                    {
+                        "node": "Detect Unmatched Invoices",
+                        "type": "main",
+                        "index": 0
+                    }
+                ],
+                [
+                    {
+                        "node": "API Error Handler",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Detect Unmatched Invoices": {
+            "main": [
+                [
+                    {
+                        "node": "Build Email Report",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Build Email Report": {
+            "main": [
+                [
+                    {
+                        "node": "Has Unmatched Invoices?",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Has Unmatched Invoices?": {
+            "main": [
+                [
+                    {
+                        "node": "Send CFO Report",
+                        "type": "main",
+                        "index": 0
+                    }
+                ],
+                [
+                    {
+                        "node": "Send No Exceptions Notice",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "API Error Handler": {
+            "main": [
+                [
+                    {
+                        "node": "Send Error Notification",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        }
+    },
+    "pinData": {},
+    "settings": {
+        "executionOrder": "v1"
+    },
+    "meta": {
+        "templateCredsSetupCompleted": true,
+        "instanceId": "ap-unmatched-invoice-detector"
+    },
+    "id": "q4hAEgd59he9UhOQ"
+}

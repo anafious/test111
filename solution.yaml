@@ -1,0 +1,14 @@
+apiVersion: solution.sap/v1
+kind: Solution
+
+metadata:
+  name: ap-unmatched-invoice-detector
+  version: "1.0.0"
+  description: >
+    Weekly n8n workflow that connects to SAP S/4HANA to detect unmatched 
+    accounts payable invoices and sends a formatted HTML summary email to the CFO.
+
+type: composite
+
+assets:
+  - ref: ./assets/n8n/asset.yaml
